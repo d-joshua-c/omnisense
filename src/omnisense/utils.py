@@ -140,6 +140,8 @@ def get_metadata(path: str) -> dict[str, str]:
             for line in result.stdout.strip().split("\n"):
                 if "=" in line:
                     k, v = line.split("=", 1)
+                    if v == "N/A":
+                        continue
                     if k == "duration":
                         info["duration"] = f"{float(v):.1f}s"
                     elif k == "bit_rate":
