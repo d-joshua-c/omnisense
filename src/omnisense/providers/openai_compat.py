@@ -7,14 +7,16 @@ When multiple files are sent in one call the OSS upload certificate is reused.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import logging
 import os
+import random
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from openai import AsyncOpenAI
+from openai import AsyncOpenAI, RateLimitError
 
 from .base import OmniProvider
 
@@ -22,6 +24,34 @@ logger = logging.getLogger(__name__)
 
 # Files larger than this are uploaded to OSS instead of base64-encoded.
 _OSS_UPLOAD_THRESHOLD_BYTES = 4 * 1024 * 1024  # 4 MB
+
+# 429 retry: exponential backoff with jitter.
+_MAX_RETRIES = int(os.environ.get("OMNISENSE_MAX_RETRIES", "3"))
+_RETRY_BASE_DELAY = float(os.environ.get("OMNISENSE_RETRY_BASE_DELAY", "2.0"))
+_RETRY_MAX_DELAY = 30.0  # hard cap per attempt
+
+
+async def _retry_with_backoff(coro_factory):
+    """Call *coro_factory* (an async callable that returns an awaitable),
+    retrying with exponential backoff + jitter on 429 RateLimitError.
+    """
+    last_exc: Exception | None = None
+    for attempt in range(_MAX_RETRIES + 1):
+        try:
+            return await coro_factory()
+        except RateLimitError as e:
+            last_exc = e
+            if attempt == _MAX_RETRIES:
+                break
+            delay = min(_RETRY_BASE_DELAY * (2 ** attempt), _RETRY_MAX_DELAY)
+            jitter = delay * 0.3 * (random.random() * 2 - 1)  # ±30%
+            wait = delay + jitter
+            logger.warning(
+                "Rate limited (429). Retrying in %.1fs (attempt %d/%d)…",
+                wait, attempt + 1, _MAX_RETRIES,
+            )
+            await asyncio.sleep(wait)
+    raise last_exc  # type: ignore[misc]
 
 # Content block builders for each media category (base64 variant).
 _BASE64_BLOCK = {
@@ -60,7 +90,9 @@ def _env(key: str, default: str = "") -> str:
     return os.environ.get(key, default).strip()
 
 
-def _build_content_block(file_path: str, mime_type: str, *, oss_url: str | None = None) -> Mapping[str, Any]:
+def _build_content_block(
+    file_path: str, mime_type: str, *, oss_url: str | None = None
+) -> Mapping[str, Any]:
     """Build a single content block for one media file."""
     category = mime_type.split("/")[0]
 
@@ -123,7 +155,9 @@ def _upload_to_oss(file_paths: list[str], model: str) -> list[str]:
     for path in file_paths:
         logger.info("Uploading %s to OSS…", path)
         oss_url, cert = OssUtils.upload(
-            model=model, file_path=path, api_key=api_key,
+            model=model,
+            file_path=path,
+            api_key=api_key,
             upload_certificate=cert,
         )
         logger.info("OSS URL: %s", oss_url)
@@ -138,7 +172,7 @@ class OpenAICompatProvider(OmniProvider):
 
     - ``OMNISENSE_BASE_URL`` — endpoint base URL (default: http://localhost:8000/v1)
     - ``OMNISENSE_API_KEY`` — auth key (default: "not-needed")
-    - ``OMNISENSE_MODEL``  — model name (default: qwen-omni-turbo)
+    - ``OMNISENSE_MODEL``  — model name (default: qwen3.5-omni-flash)
 
     For DashScope endpoints, files larger than 4 MB are auto-uploaded to OSS
     and referenced via URL.  Upload certificates are reused across files
@@ -157,10 +191,13 @@ class OpenAICompatProvider(OmniProvider):
             api_key=api_key,
             default_headers=headers,
         )
-        self._model = _env("OMNISENSE_MODEL", "qwen-omni-turbo")
+        self._model = _env("OMNISENSE_MODEL", "qwen3.5-omni-flash")
 
     async def understand(
-        self, *, files: list[tuple[str, str]], prompt: str,
+        self,
+        *,
+        files: list[tuple[str, str]],
+        prompt: str,
     ) -> str:
         """Send one or more media files to the model with a single prompt.
 
@@ -174,7 +211,11 @@ class OpenAICompatProvider(OmniProvider):
         # Decide which files need OSS upload.
         file_data: list[tuple[str, str, str | None]]
         if self._is_dashscope:
-            large = [p for p, _ in files if Path(p).stat().st_size > _OSS_UPLOAD_THRESHOLD_BYTES]
+            large = [
+                p
+                for p, _ in files
+                if Path(p).stat().st_size > _OSS_UPLOAD_THRESHOLD_BYTES
+            ]
             if large:
                 oss_urls = _upload_to_oss(large, self._model)
                 url_map = dict(zip(large, oss_urls))
@@ -186,9 +227,11 @@ class OpenAICompatProvider(OmniProvider):
 
         content = _build_user_content(file_data, prompt)
 
-        response = await self._client.chat.completions.create(
-            model=self._model,
-            messages=[{"role": "user", "content": content}],
-            max_tokens=4096,
+        response = await _retry_with_backoff(
+            lambda: self._client.chat.completions.create(
+                model=self._model,
+                messages=[{"role": "user", "content": content}],
+                max_tokens=4096,
+            )
         )
         return response.choices[0].message.content or ""
