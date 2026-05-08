@@ -97,11 +97,16 @@ async def process(
         utils.cleanup_temp_files()
 
 
+# Images larger than this are compressed before sending to the model.
+_IMAGE_SIZE_LIMIT = 15 * 1024 * 1024  # 15 MB
+
+
 def _preprocess(local_path: str, ext: str, mime_type: str) -> str:
     """Preprocess media file if needed, returning the path to use."""
     category = mime_type.split("/")[0]
+    if category == "image" and Path(local_path).stat().st_size > _IMAGE_SIZE_LIMIT:
+        return utils.compress_image(local_path)
     if category == "audio" and ext in {".aac", ".wma"}:
-        # Convert non-standard formats to WAV.
         tmpdir = tempfile.mkdtemp(prefix="omnisense_")
         return utils.convert_audio(local_path, tmpdir)
     return local_path

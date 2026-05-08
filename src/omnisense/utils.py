@@ -208,3 +208,32 @@ def convert_audio(input_path: str, output_dir: str) -> str:
     )
     logger.info("Audio converted: %s → %s", input_path, output_path)
     return _register_temp(output_path)
+
+
+def compress_image(input_path: str) -> str:
+    """Scale down an oversized image so the model accepts it.
+
+    Resizes to max 4096 px on the longest side, keeping aspect ratio.
+    Returns the path to the compressed temp file.
+    """
+    from PIL import Image
+
+    ext = Path(input_path).suffix.lower()
+    output_path = tempfile.mktemp(suffix=ext, prefix="omnisense_compressed_")
+    logger.info("Compressing large image: %s", input_path)
+    with Image.open(input_path) as img:
+        w, h = img.size
+        max_dim = max(w, h)
+        if max_dim > 4096:
+            ratio = 4096 / max_dim
+            img = img.resize((int(w * ratio), int(h * ratio)), Image.LANCZOS)
+        # Convert RGBA→RGB for JPEG output (JPEG doesn't support alpha).
+        save_kwargs: dict[str, object] = {}
+        if ext in {".jpg", ".jpeg"} and img.mode in ("RGBA", "P"):
+            img = img.convert("RGB")
+        img.save(output_path, quality=85, **save_kwargs)
+    orig = Path(input_path).stat().st_size
+    new = Path(output_path).stat().st_size
+    logger.info("Image compressed: %s → %s (%s → %s)",
+                _human_size(orig), _human_size(new), input_path, output_path)
+    return _register_temp(output_path)

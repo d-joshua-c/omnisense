@@ -8,6 +8,7 @@ dependencies = [
     "openai>=1.0.0",
     "httpx>=0.25.0",
     "dashscope>=1.25.17",
+    "pillow>=10.0",
 ]
 
 [project.scripts]
