@@ -37,21 +37,24 @@ def _create_provider() -> "OmniProvider":
 
 @mcp.tool()
 async def understand(
-    source: str,
+    sources: list[str],
     prompt: str | None = None,
     detail: str = "detailed",
     ctx: Context | None = None,
 ) -> str:
     """Analyze any media (image, audio, video) and return a text description.
 
+    Send one or more media files in a single call to compare or analyze
+    them together.
+
     Args:
-        source: Local file path or remote URL to the media file.
+        sources: One or more local file paths or remote URLs.
                 Supported formats:
                 Images — PNG, JPG, GIF, WebP
                 Audio  — MP3, WAV, M4A, OGG, FLAC, AAC, WMA
                 Video  — MP4, MKV, AVI, MOV, WebM, MTS, M2TS
         prompt: Optional custom instruction. e.g. "What text is in this image?"
-                or "Summarize this lecture."
+                or "Compare the audio quality across these files."
         detail: Output detail level.
                 "simple"   — one or two sentences.
                 "detailed" — full markdown analysis with sections.
@@ -66,7 +69,7 @@ async def understand(
         provider = _create_provider()
         return await process(
             provider=provider,
-            source=source,
+            sources=sources,
             prompt=prompt,
             detail=detail,
             ctx=ctx,

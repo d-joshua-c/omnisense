@@ -7,12 +7,11 @@ class OmniProvider(ABC):
     """Interface for multimodal models that understand images, audio, and video."""
 
     @abstractmethod
-    async def understand(self, *, media_path: str, mime_type: str, prompt: str) -> str:
-        """Send media to the model and return the text response.
+    async def understand(self, *, files: list[tuple[str, str]], prompt: str) -> str:
+        """Send one or more media files to the model and return the text response.
 
         Args:
-            media_path: Local path to the media file.
-            mime_type: MIME type of the media (e.g. 'image/png', 'audio/mp3', 'video/mp4').
+            files: List of (file_path, mime_type) tuples.  One or more entries.
             prompt: The instruction/question about the media.
 
         Returns:

@@ -2,6 +2,7 @@
 
 For DashScope (Qwen-Omni), large media files are auto-uploaded to OSS
 and referenced by URL instead of base64 to stay under the 6 MB body limit.
+When multiple files are sent in one call the OSS upload certificate is reused.
 """
 
 from __future__ import annotations
@@ -59,18 +60,8 @@ def _env(key: str, default: str = "") -> str:
     return os.environ.get(key, default).strip()
 
 
-def _build_user_content(
-    media_path: str,
-    mime_type: str,
-    prompt: str,
-    *,
-    oss_url: str | None = None,
-) -> list[Mapping[str, Any]]:
-    """Build the user message content array.
-
-    If *oss_url* is provided the media is referenced via that OSS URL.
-    Otherwise the file is base64-encoded inline.
-    """
+def _build_content_block(file_path: str, mime_type: str, *, oss_url: str | None = None) -> Mapping[str, Any]:
+    """Build a single content block for one media file."""
     category = mime_type.split("/")[0]
 
     if oss_url:
@@ -80,40 +71,64 @@ def _build_user_content(
                 f"Unsupported media category '{category}' from '{mime_type}'. "
                 f"Expected one of: {', '.join(_OSS_BLOCK)}"
             )
-        media_block = build(mime_type, oss_url)
-    else:
-        build = _BASE64_BLOCK.get(category)
-        if build is None:
-            raise ValueError(
-                f"Unsupported media category '{category}' from '{mime_type}'. "
-                f"Expected one of: {', '.join(_BASE64_BLOCK)}"
-            )
-        with open(media_path, "rb") as f:
-            b64 = base64.standard_b64encode(f.read()).decode("ascii")
-        media_block = build(mime_type, b64)
+        return build(mime_type, oss_url)
 
-    return [media_block, {"type": "text", "text": prompt}]
+    build = _BASE64_BLOCK.get(category)
+    if build is None:
+        raise ValueError(
+            f"Unsupported media category '{category}' from '{mime_type}'. "
+            f"Expected one of: {', '.join(_BASE64_BLOCK)}"
+        )
+    with open(file_path, "rb") as f:
+        b64 = base64.standard_b64encode(f.read()).decode("ascii")
+    return build(mime_type, b64)
 
 
-def _upload_to_oss(file_path: str, model: str) -> str:
-    """Upload *file_path* to DashScope OSS and return the ``oss://`` URL.
+def _build_user_content(
+    files: list[tuple[str, str, str | None]],
+    prompt: str,
+) -> list[Mapping[str, Any]]:
+    """Build the user message content array from multiple media files.
 
-    Requires the ``dashscope`` SDK.  Uses ``OMNISENSE_API_KEY`` as the
-    DashScope API key.
+    Args:
+        files: List of (file_path, mime_type, oss_url_or_none) tuples.
+        prompt: The text prompt to send alongside the media.
+
+    Returns:
+        A content array suitable for the OpenAI-compatible messages field.
+    """
+    content: list[Mapping[str, Any]] = []
+    for file_path, mime_type, oss_url in files:
+        content.append(_build_content_block(file_path, mime_type, oss_url=oss_url))
+    content.append({"type": "text", "text": prompt})
+    return content
+
+
+def _upload_to_oss(file_paths: list[str], model: str) -> list[str]:
+    """Upload multiple files to DashScope OSS, reusing the upload certificate.
+
+    Returns a list of ``oss://`` URLs in the same order as *file_paths*.
     """
     try:
         from dashscope.utils.oss_utils import OssUtils
     except ImportError:
         raise RuntimeError(
-            "File is too large for base64 encoding and the dashscope SDK "
+            "Files are too large for base64 encoding and the dashscope SDK "
             "is not installed. Install it with: uv add dashscope"
         )
 
     api_key = _env("OMNISENSE_API_KEY")
-    logger.info("Uploading %s to OSS…", file_path)
-    oss_url, _ = OssUtils.upload(model=model, file_path=file_path, api_key=api_key)
-    logger.info("OSS URL: %s", oss_url)
-    return oss_url
+    cert = None
+    urls: list[str] = []
+    for path in file_paths:
+        logger.info("Uploading %s to OSS…", path)
+        oss_url, cert = OssUtils.upload(
+            model=model, file_path=path, api_key=api_key,
+            upload_certificate=cert,
+        )
+        logger.info("OSS URL: %s", oss_url)
+        urls.append(oss_url)
+    return urls
 
 
 class OpenAICompatProvider(OmniProvider):
@@ -126,8 +141,8 @@ class OpenAICompatProvider(OmniProvider):
     - ``OMNISENSE_MODEL``  — model name (default: qwen-omni-turbo)
 
     For DashScope endpoints, files larger than 4 MB are auto-uploaded to OSS
-    and referenced via URL.  Set ``OMNISENSE_DASHSCOPE=true`` (or any non-empty
-    value) to enable the ``X-DashScope-OssResourceResolve`` header.
+    and referenced via URL.  Upload certificates are reused across files
+    sent in the same call.
     """
 
     def __init__(self) -> None:
@@ -144,15 +159,32 @@ class OpenAICompatProvider(OmniProvider):
         )
         self._model = _env("OMNISENSE_MODEL", "qwen-omni-turbo")
 
-    async def understand(self, *, media_path: str, mime_type: str, prompt: str) -> str:
-        oss_url: str | None = None
+    async def understand(
+        self, *, files: list[tuple[str, str]], prompt: str,
+    ) -> str:
+        """Send one or more media files to the model with a single prompt.
 
+        Args:
+            files: List of (file_path, mime_type) tuples.
+            prompt: The text prompt to send alongside the media.
+
+        Returns:
+            The model's text response.
+        """
+        # Decide which files need OSS upload.
+        file_data: list[tuple[str, str, str | None]]
         if self._is_dashscope:
-            file_size = Path(media_path).stat().st_size
-            if file_size > _OSS_UPLOAD_THRESHOLD_BYTES:
-                oss_url = _upload_to_oss(media_path, self._model)
+            large = [p for p, _ in files if Path(p).stat().st_size > _OSS_UPLOAD_THRESHOLD_BYTES]
+            if large:
+                oss_urls = _upload_to_oss(large, self._model)
+                url_map = dict(zip(large, oss_urls))
+                file_data = [(p, m, url_map.get(p)) for p, m in files]
+            else:
+                file_data = [(p, m, None) for p, m in files]
+        else:
+            file_data = [(p, m, None) for p, m in files]
 
-        content = _build_user_content(media_path, mime_type, prompt, oss_url=oss_url)
+        content = _build_user_content(file_data, prompt)
 
         response = await self._client.chat.completions.create(
             model=self._model,
