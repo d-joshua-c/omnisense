@@ -1,0 +1,21 @@
+# Byte-compiled
+__pycache__/
+*.pyc
+
+# Virtual environment
+.venv/
+
+# Distribution
+dist/
+*.egg-info/
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Temp files
+*.tmp

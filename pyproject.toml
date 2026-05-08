@@ -1,0 +1,26 @@
+[project]
+name = "omnisense"
+version = "0.1.0"
+description = "MCP server for full-modal understanding (images, audio, video)"
+requires-python = ">=3.12"
+dependencies = [
+    "mcp>=1.0.0",
+    "openai>=1.0.0",
+    "httpx>=0.25.0",
+]
+
+[project.scripts]
+omnisense = "omnisense.__main__:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[dependency-groups]
+dev = [
+    "pytest>=7.0",
+    "pytest-asyncio>=0.21",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/omnisense"]
